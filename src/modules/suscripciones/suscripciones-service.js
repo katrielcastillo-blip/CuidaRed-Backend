@@ -225,6 +225,126 @@ export async function programarCancelacion({ stripe, stripeSystemRpc, rpc, cuent
   await cancelarRenovacionStripe(stripe, stripeSystemRpc, cuentaId, parsed.data.subscription_id);
 }
 
+const reanudacionSchema = z.object({
+  cancelacion_programada: z.boolean(),
+  vigencia_hasta: z.iso.datetime({ offset: true }).nullable(),
+});
+const estadosReanudables = new Set(['active', 'trialing']);
+const ventanaEventosReanudacion = 60 * 60;
+const paginasEventosReanudacion = 5;
+const esperasSincronizacionMs = [0, 300, 900];
+const reanudacionNoPermitida = () =>
+  new AppError(
+    409,
+    'RENEWAL_RESUME_NOT_ALLOWED',
+    'Solo puedes reanudar la renovación mientras la cancelación está programada y el período pagado sigue vigente.',
+  );
+const pausa = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const tieneCampo = (objeto, campo) => !!objeto && Object.hasOwn(objeto, campo);
+
+// El evento auténtico de Stripe que deshizo la cancelación: la suscripción ya no la tiene programada
+// y `previous_attributes` muestra que el cambio fue justamente ese.
+function esEventoReanudacion(event, subId) {
+  const sub = event?.data?.object;
+  const previo = event?.data?.previous_attributes;
+  return (
+    event?.type === 'customer.subscription.updated' &&
+    id(sub, 'sub_') === subId &&
+    sub.cancel_at_period_end !== true &&
+    sub.cancel_at == null &&
+    (tieneCampo(previo, 'cancel_at_period_end') || tieneCampo(previo, 'cancel_at'))
+  );
+}
+
+async function buscarEventoReanudacion(stripe, subId, desde, hasta) {
+  let cursor;
+  for (let pagina = 0; pagina < paginasEventosReanudacion; pagina++) {
+    // Stripe lista los eventos del más reciente al más antiguo: el primero que coincide es el vigente.
+    const page = await stripe.listEvents({ desde, hasta, cursor });
+    const evento = page.data.find((event) => esEventoReanudacion(event, subId));
+    if (evento) return evento;
+    if (!page.has_more) return null;
+    const next = page.data.at(-1)?.id;
+    if (!next || next === cursor) return null;
+    cursor = next;
+  }
+  return null;
+}
+
+/**
+ * Reanuda la renovación de una suscripción con cancelación programada y aplica el estado igual que el
+ * webhook: busca el evento `customer.subscription.updated` auténtico y lo procesa con la misma
+ * transacción, que deduplica el evento cuando el webhook llegue después. Devuelve si quedó conciliado.
+ */
+export async function reanudarRenovacion({
+  stripe,
+  stripeSystemRpc,
+  rpc,
+  cuentaId,
+  now = () => new Date(),
+  esperar = pausa,
+}) {
+  const estado = reanudacionSchema.safeParse(
+    await rpc('api_stripe_gestion', { p_cuenta_id: cuentaId }),
+  );
+  if (!estado.success) throw unavailable();
+  const inicio = now().getTime();
+  const { cancelacion_programada: programada, vigencia_hasta: vigencia } = estado.data;
+  if (!programada || !vigencia || Date.parse(vigencia) <= inicio) throw reanudacionNoPermitida();
+
+  // Misma comprobación de titular, suscripción gestionada y cambio inmediato pendiente que la cancelación.
+  const parsed = cancelacionSchema.safeParse(
+    await rpc('api_stripe_preparar_cancelacion', { p_cuenta_id: cuentaId }),
+  );
+  if (!parsed.success) throw unavailable();
+  const subId = parsed.data.subscription_id;
+  const verificar = (sub) => {
+    if (sub?.id !== subId || sub.livemode !== false) throw unavailable();
+    return sub;
+  };
+  const actual = verificar(await stripe.retrieveSubscription(subId));
+  if (!contextoSuscripcion(actual)) throw unavailable();
+  const finPeriodo = actual.items?.data?.[0]?.current_period_end;
+  if (
+    !estadosReanudables.has(actual.status) ||
+    actual.schedule ||
+    (Number.isSafeInteger(finPeriodo) && finPeriodo * 1000 <= inicio) ||
+    (Number.isSafeInteger(actual.cancel_at) && actual.cancel_at * 1000 <= inicio)
+  )
+    throw reanudacionNoPermitida();
+
+  // Si Stripe ya no tiene la cancelación (reintento o conciliación pendiente), solo se sincroniza.
+  const clave = `cuidared:reanudar:${randomUUID()}`;
+  let resultado = actual;
+  if (resultado.cancel_at_period_end === true)
+    resultado = verificar(
+      await stripe.updateSubscription(subId, { cancel_at_period_end: false }, `${clave}:periodo`),
+    );
+  if (resultado.cancel_at != null)
+    resultado = verificar(
+      await stripe.updateSubscription(subId, { cancel_at: '' }, `${clave}:fecha`),
+    );
+  if (
+    resultado.cancel_at_period_end === true ||
+    resultado.cancel_at != null ||
+    !estadosReanudables.has(resultado.status)
+  )
+    throw unavailable();
+
+  const desde = Math.floor(inicio / 1000) - ventanaEventosReanudacion;
+  for (const espera of esperasSincronizacionMs) {
+    if (espera) await esperar(espera);
+    const hasta = Math.floor(now().getTime() / 1000) + 60;
+    const event = await buscarEventoReanudacion(stripe, subId, desde, hasta);
+    if (event) {
+      await procesarEventoStripe({ stripe, stripeSystemRpc, event });
+      return { sincronizada: true };
+    }
+  }
+  // Stripe ya confirmó la reanudación; el webhook firmado aplicará el mismo evento al recibirlo.
+  return { sincronizada: false };
+}
+
 export async function solicitarCambioPlan({
   stripe,
   stripeSystemRpc,

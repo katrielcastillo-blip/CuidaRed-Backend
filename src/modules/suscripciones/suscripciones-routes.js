@@ -9,6 +9,7 @@ import {
   iniciarCheckout,
   procesarEventoStripe,
   programarCancelacion,
+  reanudarRenovacion,
   solicitarCambioPlan,
 } from './suscripciones-service.js';
 import { codigoCotizacion, limitesPlan, versionOferta } from './suscripciones-schemas.js';
@@ -126,12 +127,13 @@ export function createSuscripcionesRouter({ env, stripe, stripeSystemRpc, audit,
   const router = Router({ mergeParams: true });
   const configurado = !!(stripe && stripeSystemRpc);
   const acceso = requirePermiso(permiso);
-  const registrar = (res, action) =>
+  const registrar = (res, action, extra = {}) =>
     audit({
       requestId: res.locals.requestId,
       actorId: res.locals.actorId,
       action,
       result: 'success',
+      ...extra,
     });
 
   router.get('/suscripcion/gestion', acceso, async (_req, res) => {
@@ -237,6 +239,21 @@ export function createSuscripcionesRouter({ env, stripe, stripeSystemRpc, audit,
     const { rpc } = res.locals.access.repository;
     await programarCancelacion({ stripe, stripeSystemRpc, rpc, cuentaId });
     registrar(res, 'stripe.cancellation_scheduled');
+    res.status(204).end();
+  });
+  router.post('/suscripcion/reanudacion', acceso, exigirTitular, async (req, res) => {
+    if (!configurado) throw pagosNoDisponibles();
+    if (req.body !== undefined) parseInput(z.strictObject({}), req.body);
+    const { cuentaId } = res.locals.cuenta;
+    const { rpc } = res.locals.access.repository;
+    const { sincronizada } = await reanudarRenovacion({
+      stripe,
+      stripeSystemRpc,
+      rpc,
+      cuentaId,
+      now,
+    });
+    registrar(res, 'stripe.renewal_resumed', sincronizada ? {} : { code: 'STRIPE_SYNC_PENDING' });
     res.status(204).end();
   });
   return router;

@@ -1,5 +1,11 @@
 # Cambios actuales
 
+## 18/12/2026 — Reanudar la renovación antes del fin del período pagado
+
+- Nueva ruta `POST /api/v1/cuentas/:cuentaId/suscripcion/reanudacion`. Requiere `cuenta:suscripcion`, titular y Sandbox configurado, y no admite cuerpo. Solo procede con la cancelación programada y la vigencia futura; si no, responde 409 `RENEWAL_RESUME_NOT_ALLOWED`. Devuelve 204 y registra la auditoría `stripe.renewal_resumed`.
+- `reanudarRenovacion` (`suscripciones-service.js`) reutiliza `api_stripe_gestion` y `api_stripe_preparar_cancelacion`. Desactiva `cancel_at_period_end` o borra `cancel_at` con clave de idempotencia. Después procesa el evento auténtico `customer.subscription.updated` con `procesarEventoStripe`, la misma ruta del webhook, para que `GET /gestion` quede conciliado de inmediato. Sin migraciones ni cambios en Supabase.
+- Contrato actualizado en `docs/contratos/suscripciones.md`; 8 pruebas nuevas en `tests/suscripciones.test.js` con Stripe simulado.
+
 ## 07/12/2026 — Consultas naturales del asistente y seguimiento por cuidador
 
 - Se reutilizan las rutas y RPC del asistente, alertas y agenda. Interpretación local de estados, fechas dominicanas y continuaciones; resolución de alertas por `fecha_atencion`, con aviso de fechas ausentes. Totales sobre todas las páginas, nunca sobre la muestra de tarjetas.

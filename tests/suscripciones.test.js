@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js';
 import { readEnv } from '../src/config/env.js';
 import { unavailable } from '../src/lib/errors.js';
 import { mapRpcError } from '../src/modules/access/supabase-gateway.js';
+import { reanudarRenovacion } from '../src/modules/suscripciones/suscripciones-service.js';
 import { conSesion, cuentaCon, perfil, usuarioId } from './cuentas-support.js';
 
 const origen = 'http://localhost:5173';
@@ -150,6 +151,7 @@ function app({
     updateSchedule: vi.fn(),
     listInvoiceLines: vi.fn().mockResolvedValue([linea]),
     listInvoicePayments: vi.fn().mockResolvedValue([invoicePayment]),
+    listEvents: vi.fn().mockResolvedValue({ data: [], has_more: false }),
   };
   return {
     http: createApp({
@@ -857,5 +859,232 @@ describe('gestión del titular', () => {
       'guardar cancelación',
       'transferir titularidad',
     ]);
+  });
+});
+
+describe('reanudación de la renovación', () => {
+  const ahora = () => date;
+  const finPeriodo = timestamp + 2592000;
+  const vigente = new Date(finPeriodo * 1000).toISOString();
+  const conCancelacion = {
+    ...subscription,
+    cancel_at_period_end: true,
+    cancel_at: finPeriodo,
+    items: {
+      has_more: false,
+      data: [{ ...subscription.items.data[0], current_period_end: finPeriodo }],
+    },
+  };
+  const reanudada = { ...conCancelacion, cancel_at_period_end: false, cancel_at: null };
+  const gestionCancelada = (extra = {}) => ({
+    es_titular: true,
+    estado: 'activa',
+    acceso_operativo: true,
+    vigencia_hasta: vigente,
+    cancelacion_programada: true,
+    suscripcion_stripe: true,
+    puede_modificar: true,
+    ofertas: [],
+    ...extra,
+  });
+  const eventoReanudacion = {
+    id: 'evt_Reanudacion',
+    type: 'customer.subscription.updated',
+    created: timestamp + 5,
+    livemode: false,
+    data: {
+      object: reanudada,
+      previous_attributes: { cancel_at_period_end: true, cancel_at: finPeriodo },
+    },
+  };
+  // Eventos recientes que no deshacen la cancelación de esta cuenta y no deben procesarse.
+  const ajenos = [
+    {
+      ...eventoReanudacion,
+      id: 'evt_OtraCuenta',
+      data: { ...eventoReanudacion.data, object: { ...reanudada, id: 'sub_Otra' } },
+    },
+    {
+      ...eventoReanudacion,
+      id: 'evt_Cancelacion',
+      data: { object: conCancelacion, previous_attributes: { cancel_at_period_end: false } },
+    },
+    {
+      ...eventoReanudacion,
+      id: 'evt_SinCambio',
+      data: { object: reanudada, previous_attributes: { metadata: {} } },
+    },
+  ];
+  const reanudar = (http, body) => {
+    const peticion = conSesion(request(http).post(`${base}/reanudacion`));
+    return body === undefined ? peticion : peticion.send(body);
+  };
+  const preparar = (gestion = gestionCancelada()) =>
+    app({
+      operativa: true,
+      now: ahora,
+      handlers: {
+        api_stripe_gestion: () => gestion,
+        api_stripe_preparar_cancelacion: () => ({ subscription_id: subscription.id }),
+      },
+    });
+
+  it('deshace la cancelación en Stripe y concilia el evento auténtico antes de responder', async () => {
+    const { http, stripe, stripeSystemRpc, rpc, audit } = preparar();
+    stripe.retrieveSubscription.mockResolvedValueOnce(conCancelacion);
+    stripe.updateSubscription.mockResolvedValueOnce(reanudada);
+    stripe.listEvents.mockResolvedValueOnce({
+      data: [...ajenos, eventoReanudacion],
+      has_more: false,
+    });
+    await reanudar(http).expect(204);
+    expect(rpc).toHaveBeenCalledWith('api_stripe_preparar_cancelacion', { p_cuenta_id: '7' });
+    expect(stripe.updateSubscription).toHaveBeenCalledTimes(1);
+    expect(stripe.updateSubscription).toHaveBeenCalledWith(
+      subscription.id,
+      { cancel_at_period_end: false },
+      expect.stringMatching(/^cuidared:reanudar:[0-9a-f-]{36}:periodo$/),
+    );
+    const [ventana] = stripe.listEvents.mock.calls[0];
+    expect(ventana.desde).toBeLessThan(timestamp);
+    expect(ventana.hasta).toBeGreaterThan(timestamp);
+    expect(stripeSystemRpc.mock.calls).toEqual([
+      [
+        'api_stripe_procesar_evento',
+        {
+          p_evento_id: 'evt_Reanudacion',
+          p_tipo: 'customer.subscription.updated',
+          p_fecha: new Date((timestamp + 5) * 1000).toISOString(),
+          p_datos: expect.objectContaining({
+            suscripcion_id: subscription.id,
+            intento_id: intento,
+            cancelacion_programada: false,
+          }),
+        },
+      ],
+    ]);
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'stripe.renewal_resumed', result: 'success' }),
+    );
+    expect(audit).not.toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'STRIPE_SYNC_PENDING' }),
+    );
+  });
+
+  it('borra una fecha de cancelación fija sin tocar la renovación del período', async () => {
+    const { http, stripe } = preparar();
+    stripe.retrieveSubscription.mockResolvedValueOnce({
+      ...conCancelacion,
+      cancel_at_period_end: false,
+    });
+    stripe.updateSubscription.mockResolvedValueOnce(reanudada);
+    stripe.listEvents.mockResolvedValueOnce({ data: [eventoReanudacion], has_more: false });
+    await reanudar(http, {}).expect(204);
+    expect(stripe.updateSubscription.mock.calls).toEqual([
+      [subscription.id, { cancel_at: '' }, expect.stringMatching(/^cuidared:reanudar:.+:fecha$/)],
+    ]);
+  });
+
+  it('solo concilia si Stripe ya había reanudado la renovación', async () => {
+    const { http, stripe, stripeSystemRpc } = preparar();
+    stripe.retrieveSubscription.mockResolvedValueOnce(reanudada);
+    stripe.listEvents
+      .mockResolvedValueOnce({ data: ajenos, has_more: true })
+      .mockResolvedValueOnce({ data: [eventoReanudacion], has_more: false });
+    await reanudar(http).expect(204);
+    expect(stripe.updateSubscription).not.toHaveBeenCalled();
+    expect(stripe.listEvents.mock.calls[1][0].cursor).toBe('evt_SinCambio');
+    expect(stripeSystemRpc).toHaveBeenCalledWith(
+      'api_stripe_procesar_evento',
+      expect.objectContaining({ p_evento_id: 'evt_Reanudacion' }),
+    );
+  });
+
+  it('rechaza la reanudación sin cancelación programada o con el período vencido', async () => {
+    for (const gestion of [
+      gestionCancelada({ cancelacion_programada: false }),
+      gestionCancelada({ vigencia_hasta: new Date(date.getTime() - 1000).toISOString() }),
+      gestionCancelada({ vigencia_hasta: null }),
+    ]) {
+      const { http, stripe, rpc } = preparar(gestion);
+      const res = await reanudar(http).expect(409);
+      expect(res.body.error.code).toBe('RENEWAL_RESUME_NOT_ALLOWED');
+      expect(rpc).not.toHaveBeenCalledWith('api_stripe_preparar_cancelacion', expect.anything());
+      expect(stripe.retrieveSubscription).not.toHaveBeenCalled();
+    }
+  });
+
+  it('no reactiva una suscripción que Stripe ya terminó o cuyo período pasó', async () => {
+    for (const sub of [
+      { ...conCancelacion, status: 'canceled' },
+      { ...conCancelacion, status: 'past_due' },
+      { ...conCancelacion, cancel_at: timestamp - 1 },
+      {
+        ...conCancelacion,
+        items: {
+          has_more: false,
+          data: [{ ...subscription.items.data[0], current_period_end: timestamp }],
+        },
+      },
+      { ...conCancelacion, schedule: 'sub_sched_CuidaRed' },
+    ]) {
+      const { http, stripe, stripeSystemRpc } = preparar();
+      stripe.retrieveSubscription.mockResolvedValueOnce(sub);
+      const res = await reanudar(http).expect(409);
+      expect(res.body.error.code).toBe('RENEWAL_RESUME_NOT_ALLOWED');
+      expect(stripe.updateSubscription).not.toHaveBeenCalled();
+      expect(stripeSystemRpc).not.toHaveBeenCalled();
+    }
+  });
+
+  it('falla sin conciliar si Stripe conserva la cancelación o responde con otra suscripción', async () => {
+    for (const respuesta of [
+      conCancelacion,
+      { ...reanudada, id: 'sub_Otra' },
+      { ...reanudada, livemode: true },
+    ]) {
+      const { http, stripe, stripeSystemRpc } = preparar();
+      stripe.retrieveSubscription.mockResolvedValueOnce(conCancelacion);
+      stripe.updateSubscription.mockResolvedValueOnce(respuesta);
+      await reanudar(http).expect(503);
+      expect(stripe.listEvents).not.toHaveBeenCalled();
+      expect(stripeSystemRpc).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reserva la acción al titular, exige Sandbox y no acepta cuerpo', async () => {
+    const noTitular = app({ titular: false, operativa: true });
+    await reanudar(noTitular.http).expect(403);
+    expect(noTitular.stripe.retrieveSubscription).not.toHaveBeenCalled();
+    await reanudar(app({ enabled: false, operativa: true }).http).expect(503);
+    const { http, stripe } = preparar();
+    await reanudar(http, { cancel_at_period_end: false }).expect(422);
+    expect(stripe.updateSubscription).not.toHaveBeenCalled();
+    await conSesion(
+      request(app({ rol: 'cuidador', titular: false }).http).post(`${base}/reanudacion`),
+    ).expect(403);
+  });
+
+  it('responde aunque el evento tarde y deja la conciliación al webhook', async () => {
+    const { stripe, stripeSystemRpc } = app();
+    const rpc = vi.fn(async (nombre) =>
+      nombre === 'api_stripe_gestion' ? gestionCancelada() : { subscription_id: subscription.id },
+    );
+    const esperar = vi.fn().mockResolvedValue();
+    stripe.retrieveSubscription.mockResolvedValueOnce(conCancelacion);
+    stripe.updateSubscription.mockResolvedValueOnce(reanudada);
+    stripe.listEvents.mockResolvedValue({ data: ajenos, has_more: false });
+    const resultado = await reanudarRenovacion({
+      stripe,
+      stripeSystemRpc,
+      rpc,
+      cuentaId: '7',
+      now: ahora,
+      esperar,
+    });
+    expect(resultado).toEqual({ sincronizada: false });
+    expect(stripe.listEvents).toHaveBeenCalledTimes(3);
+    expect(esperar.mock.calls).toEqual([[300], [900]]);
+    expect(stripeSystemRpc).not.toHaveBeenCalled();
   });
 });
